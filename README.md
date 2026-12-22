@@ -53,6 +53,10 @@ An end-to-end batch data engineering pipeline: **CDC ingestion → Databricks me
 | **Gold (dims)** | SCD2 dimension snapshots with full change history | dbt Snapshot | `dbt_valid_from` / `dbt_valid_to` versioning |
 | **Gold (fact)** | Order-line grain fact table, point-in-time joined | Table | `order_timestamp BETWEEN dbt_valid_from AND dbt_valid_to` |
 
+**Databricks Lakeflow Pipeline — completed CDC ingestion run:**
+
+![CDC Pipeline Run](docs/images/cdc_pipeline_screenshot.png)
+
 ---
 
 ## Pipeline Orchestration — Airflow DAG
@@ -103,6 +107,10 @@ The gold layer produces a classic **star schema**: one fact table surrounded by 
 | **dim_employees** | SCD2 Dimension | One row per employee per version | `employee_id`, name, job_title, salary, `dbt_valid_from/to` |
 | **dim_orders** | SCD2 Dimension | One row per order per version | `order_id`, status, payment_method, `dbt_valid_from/to` |
 
+**Unity Catalog — gold layer with all star schema tables:**
+
+![Unity Catalog Gold Tables](docs/images/catalog_gold_tables_screenshot.png)
+
 ---
 
 ## SCD2 — Why Point-in-Time Joins Matter
@@ -114,6 +122,10 @@ A customer who moves cities should have their old orders attributed to their old
 </p>
 
 Every `fact_orders` row joins each dimension on `order_timestamp BETWEEN dbt_valid_from AND dbt_valid_to` — not against current-state dimensions. The [`learning_lab/`](./learning_lab) exercises let you push a real customer change through the pipeline and verify this behavior end-to-end.
+
+**SCD2 in action — customer 522 with three historical versions:**
+
+![SCD2 Customer History](docs/images/scd2_history_screenshot.png)
 
 ---
 
