@@ -14,7 +14,7 @@ from dotenv import load_dotenv
 import time 
 # ── Load connection string from .env ──
 load_dotenv(os.path.join(os.path.dirname(__file__), "..", ".env"))
-DATABASE_URL = os.getenv("postgres_ghost_connection")
+DATABASE_URL = os.getenv("POSTGRES_CONNECTION_URL")
 print(DATABASE_URL)
 # ── Paths & table mapping ──
 DATA_DIR = Path(__file__).resolve().parent.parent / "walmart_dataset" / "data"

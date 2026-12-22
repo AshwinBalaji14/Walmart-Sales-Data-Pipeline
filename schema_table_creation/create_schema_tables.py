@@ -9,7 +9,7 @@ import os
 
 # ── Load connection string from .env ──
 load_dotenv(os.path.join(os.path.dirname(__file__), "..", ".env"))
-DATABASE_URL = os.getenv("postgres_ghost_connection")
+DATABASE_URL = os.getenv("POSTGRES_CONNECTION_URL")
 
 # ── DDL: Schema + Tables ──
 DDL_SQL = """

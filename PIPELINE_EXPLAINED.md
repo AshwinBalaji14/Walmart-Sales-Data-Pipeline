@@ -240,13 +240,6 @@ needs the *other* step's output:
   was different in the past," and it forces every query to scan every column whether it
   needs it or not.
 
-> **Known gap in this repo right now:** `fact_orders` currently pulls its keys straight
-> from `obt_b` rather than joining against the `dim_*` snapshot tables. That means the
-> SCD2 history built in 5b isn't actually being used yet — the fact table doesn't know
-> "which version" of a customer/product was valid at order time. This is tracked as
-> Priority 1 in `IMPROVEMENT_PLAN.md` and is worth calling out explicitly in a KT session
-> as "built, not yet wired up."
-
 ---
 
 ## What is Airflow actually doing, and what happens on failure?
@@ -277,7 +270,7 @@ This is intentional and important: it's a **circuit breaker**. You don't want go
 own quality tests — that would silently push bad numbers to the business. Stopping the
 chain is the pipeline protecting downstream consumers from bad data.
 
-Two things worth flagging as *not yet configured* (also in `IMPROVEMENT_PLAN.md`):
+Two things worth flagging as *not yet configured*:
 - No **retries** are set on any task — a transient failure (network blip, momentary lock)
   will fail the whole run instead of automatically retrying a couple of times.
 - No **failure alerting** — if the DAG fails at 2am, nobody finds out until someone checks

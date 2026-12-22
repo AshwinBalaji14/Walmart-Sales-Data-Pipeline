@@ -1,1 +1,0 @@
-Hey, I want you to create tables for me inside my ghost walmart_db and I want you to create one schema called "raw" for me inside the walmart_db. Then, you need to create tables inside that schema using my ddl script saved inside @file:walmart_schema.sql

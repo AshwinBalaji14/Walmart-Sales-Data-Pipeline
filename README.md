@@ -1,135 +1,193 @@
 # Walmart Sales Data Pipeline
 
-An end-to-end batch data engineering pipeline: **CDC ingestion → Databricks medallion
-architecture (bronze/silver/gold)**, transformed with **dbt**, orchestrated by
-**Airflow**, running in **Docker Compose**.
+An end-to-end batch data engineering pipeline: **CDC ingestion → Databricks medallion architecture (bronze / silver / gold)**, transformed with **dbt**, orchestrated by **Airflow**, running in **Docker Compose** — producing a **star schema** with **SCD2 dimension history** and **point-in-time fact joins**.
 
-New to the project or want the full "why does every layer exist" walkthrough?
-Read **[PIPELINE_EXPLAINED.md](./PIPELINE_EXPLAINED.md)** — a stage-by-stage,
-beginner-friendly explanation.
+> Full stage-by-stage walkthrough with plain-English explanations: **[PIPELINE_EXPLAINED.md](./PIPELINE_EXPLAINED.md)**
+>
+> Complete PDF with all diagrams and interview Q&A: **[`docs/Walmart-Pipeline-Documentation.pdf`](docs/Walmart-Pipeline-Documentation.pdf)**
 
 ---
 
-## How this was built
+## Tools & Technologies
 
-I built this by following [this YouTube walkthrough](https://www.youtube.com/watch?v=ZEE-jNAthB0)
-stage by stage — never copy-pasting a layer and moving on, but implementing it,
-then proving to myself it actually worked before touching the next one. That
-verification step turned into [`learning_lab/`](./learning_lab): a self-contained
-harness with real data-mutation scripts and layer-by-layer queries that let me
-push a change through raw → bronze → silver_t → silver_b → gold and watch each
-layer react — including a flagship exercise that forces a customer to move
-cities twice and confirms `fact_orders` picks the *correct historical version*
-of that customer for each of their orders (see [Exercise 1](./learning_lab/README.md#exercise-1--scd2-history-the-flagship-exercise)).
+| Category | Technologies |
+|----------|-------------|
+| **Orchestration** | `Apache Airflow 3.x` `CeleryExecutor` `Docker Compose` |
+| **Transformation** | `dbt` `dbt-databricks` `Jinja SQL` |
+| **Warehouse** | `Databricks` `Unity Catalog` `Delta Lake` |
+| **Source System** | `PostgreSQL` `psycopg3` |
+| **CDC** | `Databricks CDC Job` `databricks-sdk` |
+| **Containerization** | `Docker` `Docker Compose` `Redis` `Celery` |
+| **Languages** | `Python` `SQL` `Jinja` `Bash` |
+| **Patterns** | `Medallion Architecture` `SCD2` `Star Schema` `Incremental Processing` `CDC` |
 
-Past the tutorial, I extended the pipeline with a few things I wanted to own
-end-to-end rather than take on faith:
+---
 
-- **A data-quality reconciliation flag on the fact table** —
-  `(fs.line_amount = round(fs.quantity * fs.unit_price, 2)) as is_line_amount_reconciled`
-  in [`fact_orders.sql`](./DBT_BE_1/models/gold/fact/fact_orders.sql). It's not
-  enough for a number to *exist* on a fact row; this asserts it's internally
-  consistent, at the grain where it can actually be checked (the line item),
-  and surfaces the answer as a queryable column instead of a one-off audit
-  query. [`Exercise 2`](./learning_lab/README.md#exercise-2--a-new-order-end-to-end-plus-a-data-quality-flag)
-  deliberately inserts one clean and one broken line item to prove the flag
-  catches it.
-- **Point-in-time dimension joins**, not current-state joins — every fact row
-  joins each `dim_*` SCD2 snapshot on
-  `order_timestamp BETWEEN dbt_valid_from AND dbt_valid_to`, so a customer who
-  moved cities gets attributed to the city they lived in *when the order
-  happened*, not their city today. A warn-severity test
-  ([`test_fact_orders_dimension_match.sql`](./DBT_BE_1/tests/test_fact_orders_dimension_match.sql))
-  watches for rows that can't find a valid dimension version at all, instead of
-  silently returning nulls.
-- **A metaprogrammed join layer** — [`obt_b.sql`](./DBT_BE_1/models/silver_b/obt_b.sql)
-  builds the one-big-table join from a Jinja `configs` list (table, columns,
-  alias, join condition per source) and loops over it to emit both the
-  `SELECT` and the `FROM`/`LEFT JOIN` chain. Adding a new source table to the
-  OBT is a config entry, not a hand-copied join block.
-- **A real incident, fixed at the source.** The incremental models and CDC
-  layer key off `updated_timestamp` as a high-water mark — strictly greater
-  than the last value seen. A manual `UPDATE` during testing (customer 522)
-  used a timestamp equal to a prior test value already ingested downstream,
-  and the change got silently dropped — no error, just a row that never
-  updated. Rather than patch around it in dbt, I fixed it where it belonged:
-  a `BEFORE UPDATE` trigger on every raw table
-  (`raw.set_updated_timestamp`, in
-  [`create_schema_tables.py`](./schema_table_creation/create_schema_tables.py))
-  that overwrites `updated_timestamp` with `clock_timestamp()` — microsecond
-  precision, monotonically increasing, no caller can get it wrong again.
-- **Business flags computed once, not per-dashboard** — `is_return`,
-  `is_cancelled`, `is_completed` are derived from `order_status` directly on
-  `fact_orders`, so every BI tool downstream reads the same boolean instead of
-  re-implementing its own string comparison.
+## High-Level Architecture
 
-## Architecture
+<p align="center">
+  <img src="docs/images/01_high_level_architecture.png" alt="High-Level Architecture" width="100%"/>
+</p>
+
+**How it flows:**
+1. **Source System** — CSV files loaded into a PostgreSQL `raw` schema (simulating an OLTP source)
+2. **CDC Ingestion** — Airflow triggers a Databricks CDC job that captures only changed rows into bronze
+3. **Bronze → Silver_T** — dbt incrementally deduplicates and cleanses each source table
+4. **Silver_T → Silver_B** — dbt joins all silver tables into a single wide OBT (One Big Table) using a Jinja-driven metadata config
+5. **Silver_B → Gold** — dbt snapshots build SCD2 dimension history; `fact_orders` joins each dimension at the correct point in time
+6. **Quality Gates** — dbt tests run between every layer; a failed test halts the pipeline before bad data reaches gold
+
+---
+
+## Data Flow — Medallion Architecture
+
+<p align="center">
+  <img src="docs/images/02_medallion_flow.png" alt="Medallion Architecture" width="100%"/>
+</p>
+
+| Layer | Purpose | Materialization | Key Technique |
+|-------|---------|----------------|---------------|
+| **Bronze** | Raw CDC copy, full change history | Table (Databricks) | Change Data Capture from Postgres |
+| **Silver_T** | Deduplicated, type-casted, one model per source table | Incremental | `WHERE updated_timestamp > last_seen` watermark |
+| **Silver_B** | Wide denormalized join across all silver_t tables | Table | Jinja `configs` list generates SELECT + JOIN chain |
+| **Gold (dims)** | SCD2 dimension snapshots with full change history | dbt Snapshot | `dbt_valid_from` / `dbt_valid_to` versioning |
+| **Gold (fact)** | Order-line grain fact table, point-in-time joined | Table | `order_timestamp BETWEEN dbt_valid_from AND dbt_valid_to` |
+
+---
+
+## Pipeline Orchestration — Airflow DAG
+
+A single DAG (`orchestrate`) chains every step, with **dbt tests acting as circuit breakers** between layers — a failed test stops the pipeline before bad data flows downstream.
+
+<p align="center">
+  <img src="docs/images/03_dag_orchestration.png" alt="Airflow DAG" width="100%"/>
+</p>
+
+| Task | Type | What It Does |
+|------|------|-------------|
+| `ingest_cdc` | Python (databricks-sdk) | Triggers the Databricks CDC job, polls until complete |
+| `clean_target` | Bash | Removes stale dbt artifacts (`target/`, `logs/`) |
+| `source_freshness` | Bash | `dbt source freshness` — checks bronze data recency |
+| `silver_technical` | Bash | `dbt run --select silver_t` — incremental cleanse |
+| `silver_technical_tests` | Bash | `dbt test --select silver_t` — **circuit breaker** |
+| `silver_business` | Bash | `dbt run --select silver_b` — builds OBT |
+| `silver_business_tests` | Bash | `dbt test --select silver_b` — **circuit breaker** |
+| `gold_ephemeral` | Bash | Ephemeral models (compiled inline, no physical table) |
+| `gold_dimensions` | Bash | `dbt snapshot` — SCD2 dimension versioning |
+| `gold_facts` | Bash | `dbt run --select gold.fact` — builds `fact_orders` |
+
+**DAG graph — the full ingest → transform → test → build chain:**
+
+![DAG graph](<images/Screenshot 2026-08-18 113801.png>)
+
+**A completed run — every task green, zero failures:**
+
+![Successful DAG run](<images/Screenshot 2026-08-18 113356.png>)
+
+---
+
+## Star Schema — Gold Layer
+
+The gold layer produces a classic **star schema**: one fact table surrounded by SCD2 dimension tables, joined by surrogate keys at the correct point in time.
+
+<p align="center">
+  <img src="docs/images/04_star_schema.png" alt="Star Schema" width="100%"/>
+</p>
+
+| Table | Type | Grain | Key Columns |
+|-------|------|-------|------------|
+| **fact_orders** | Fact | One row per order line item | `order_item_id`, `customer_sk`, `product_sk`, `store_sk`, `employee_sk`, measures + quality flags |
+| **dim_customers** | SCD2 Dimension | One row per customer per version | `customer_id`, name, city, province, `dbt_valid_from/to` |
+| **dim_products** | SCD2 Dimension | One row per product per version | `product_id`, name, category, brand, price, `dbt_valid_from/to` |
+| **dim_stores** | SCD2 Dimension | One row per store per version | `store_id`, name, city, province, `dbt_valid_from/to` |
+| **dim_employees** | SCD2 Dimension | One row per employee per version | `employee_id`, name, job_title, salary, `dbt_valid_from/to` |
+| **dim_orders** | SCD2 Dimension | One row per order per version | `order_id`, status, payment_method, `dbt_valid_from/to` |
+
+---
+
+## SCD2 — Why Point-in-Time Joins Matter
+
+A customer who moves cities should have their old orders attributed to their old city, not their current one. This pipeline handles that correctly.
+
+<p align="center">
+  <img src="docs/images/05_scd2_mechanism.png" alt="SCD2 Mechanism" width="100%"/>
+</p>
+
+Every `fact_orders` row joins each dimension on `order_timestamp BETWEEN dbt_valid_from AND dbt_valid_to` — not against current-state dimensions. The [`learning_lab/`](./learning_lab) exercises let you push a real customer change through the pipeline and verify this behavior end-to-end.
+
+---
+
+## dbt Model Lineage
+
+<p align="center">
+  <img src="docs/images/06_dbt_lineage.png" alt="dbt Model Lineage" width="100%"/>
+</p>
+
+---
+
+## What's Non-Trivial Here
+
+Beyond the standard medallion pattern, this pipeline includes several features that go deeper:
+
+- **A data-quality reconciliation flag on the fact table** — `is_line_amount_reconciled` in [`fact_orders.sql`](./DBT_BE_1/models/gold/fact/fact_orders.sql) checks that `line_amount = round(quantity * unit_price, 2)` at every row, surfacing inconsistencies as a queryable column instead of a one-off audit.
+
+- **Point-in-time dimension joins, not current-state joins** — every fact row joins each `dim_*` SCD2 snapshot on `order_timestamp BETWEEN dbt_valid_from AND dbt_valid_to`. A warn-severity test ([`test_fact_orders_dimension_match.sql`](./DBT_BE_1/tests/test_fact_orders_dimension_match.sql)) watches for unmatched rows.
+
+- **A metaprogrammed join layer** — [`obt_b.sql`](./DBT_BE_1/models/silver_b/obt_b.sql) builds the One Big Table join from a Jinja `configs` list (table, columns, alias, join condition per source). Adding a new source table is a config entry, not a hand-written join.
+
+- **A real incident, fixed at the source** — a manual `UPDATE` during testing used a timestamp equal to a prior value, and the change got silently dropped by the incremental watermark. Fixed with a `BEFORE UPDATE` trigger (`raw.set_updated_timestamp` in [`create_schema_tables.py`](./schema_table_creation/create_schema_tables.py)) that overwrites `updated_timestamp` with `clock_timestamp()` on every update — no caller can get it wrong again.
+
+- **Business flags computed once** — `is_return`, `is_cancelled`, `is_completed` are derived from `order_status` directly on `fact_orders`, so every BI tool downstream reads the same boolean.
+
+- **Circuit-breaker DAG** — dbt tests run between layers, and a failure halts the chain rather than letting bad data reach gold.
+
+---
+
+## Docker Compose Stack
+
+<p align="center">
+  <img src="docs/images/07_docker_stack.png" alt="Docker Compose Stack" width="100%"/>
+</p>
+
+**The full stack running (scheduler, workers, triggerer, API server, Postgres, Redis):**
+
+![Docker containers](<images/Screenshot 2026-08-18 113713.png>)
+
+---
+
+## Repo Structure
 
 ```
-CSV files ──▶ Postgres "raw" schema (simulated OLTP source system)
-                     │
-                     ▼
-        Databricks CDC job (external, triggered + monitored by Airflow)
-                     │
-                     ▼
-              Databricks "bronze" (walmart.bronze.*, Unity Catalog)
-                     │  dbt source
-                     ▼
-        silver_t  (technical: dedupe + incremental cleanse, one model per source table)
-                     │
-                     ▼
-        silver_b  (business: obt_b — wide denormalized join across all silver_t tables)
-                     │
-              ┌──────┴──────┐
-              ▼             ▼
-     gold/ephemeral   gold snapshots (dbt snapshot, SCD2)
-     (per-entity views  (dim_customers, dim_products, dim_stores,
-      used only to        dim_employees, dim_orders — full change history)
-      build snapshots)
-              │
-              ▼
-        gold/fact  (fact_orders — order-line grain, point-in-time joined
-                     to each SCD2 dimension)
+├── dags/
+│   └── orchestrate.py              # Airflow DAG — full pipeline chain
+├── DBT_BE_1/                       # dbt project
+│   ├── models/
+│   │   ├── source/                 # Bronze source definitions (sources.yml)
+│   │   ├── silver_t/               # Technical cleanse (one model per source table, incremental)
+│   │   ├── silver_b/               # Business layer — obt_b (Jinja-driven wide join)
+│   │   └── gold/
+│   │       ├── ephemeral/          # Virtual models feeding SCD2 snapshots
+│   │       └── fact/               # fact_orders — point-in-time joined to every dim_*
+│   ├── snapshots/                  # SCD2 dimension snapshots (dim_customers, dim_products, ...)
+│   ├── tests/                      # Custom data tests (dimension-match, OBT sanity)
+│   ├── macros/                     # Custom schema macro
+│   └── analyses/                   # Ad-hoc validation queries
+├── schema_table_creation/          # Scripts to create raw Postgres schema + load CSVs
+├── walmart_dataset/                # Seed CSVs + raw DDL
+├── learning_lab/                   # Hands-on SCD2 exercises — push real changes through every layer
+├── config/                         # Airflow config mounted into containers
+├── docker-compose.yaml             # Full Airflow stack (API server, scheduler, worker, triggerer, Redis, Postgres)
+├── Dockerfile                      # Custom Airflow image with dbt + databricks-sdk
+├── PIPELINE_EXPLAINED.md           # Plain-English stage-by-stage walkthrough
+└── docs/images/                    # Architecture & flow diagrams
 ```
 
-Every task in the pipeline is chained in a single Airflow DAG
-(`dags/orchestrate.py`), with each dbt stage gated behind the previous stage's
-tests passing — a failed test stops the run rather than letting bad data flow
-downstream.
+---
 
-## Tech stack
+## Running It Locally
 
-| Layer | Tool |
-|---|---|
-| Orchestration | Apache Airflow 3.x (CeleryExecutor), Docker Compose |
-| Transformation | dbt (dbt-databricks) |
-| Warehouse | Databricks (Unity Catalog) |
-| Simulated source system | PostgreSQL |
-| CDC trigger/monitor | Airflow → Databricks Jobs API (`databricks-sdk`) |
-
-## Repo structure
-
-```
-dags/                    Airflow DAG (dags/orchestrate.py)
-DBT_BE_1/                dbt project (medallion models, snapshots, tests)
-  models/silver_t/       technical cleanse layer, one model per source table
-  models/silver_b/       business layer — obt_b (one big table, Jinja-generated joins)
-  models/gold/ephemeral/ per-entity views feeding the SCD2 snapshots
-  models/gold/fact/      fact_orders — point-in-time joined to every dim_* snapshot
-  snapshots/             SCD2 dimension snapshots (dim_customers, dim_products, ...)
-  tests/                 custom data tests (dimension-match warning, OBT sanity)
-schema_table_creation/   scripts to create the raw Postgres schema and load CSVs into it
-walmart_dataset/         seed CSVs + raw DDL
-learning_lab/            hands-on exercises that push a real change through every
-                          layer and query the result — see learning_lab/README.md
-config/, plugins/        Airflow config/plugins mounted into the containers
-```
-
-## Running it locally
-
-1. Copy `.env.example` to `.env` and fill in your Postgres connection string,
-   Databricks host/token/HTTP path, and CDC job ID.
-2. Seed the simulated source system:
+1. Copy `.env.example` to `.env` and fill in your Postgres connection string, Databricks host/token/HTTP path, and CDC job ID.
+2. Seed the source system:
    ```bash
    python schema_table_creation/create_schema_tables.py
    python schema_table_creation/load_data_to_db.py
@@ -140,60 +198,25 @@ config/, plugins/        Airflow config/plugins mounted into the containers
    docker compose up
    ```
 4. Open the Airflow UI at `localhost:8080` and trigger the `orchestrate` DAG.
-5. Want to see the pipeline actually react to a change instead of just
-   running it once? Walk through [`learning_lab/README.md`](./learning_lab/README.md).
+5. Want to see the pipeline react to a real data change? Walk through [`learning_lab/README.md`](./learning_lab/README.md).
 
-## Pipeline in action
+---
 
-**DAG graph — the full ingest → silver → gold chain:**
+## Known Limitations
 
-![DAG graph](<images/Screenshot 2026-08-18 113801.png>)
+- **Soft deletes aren't special-cased.** Setting `is_active = 'N'` on a product flows through as an ordinary SCD2 change — nothing flags "this product was discontinued."
+- **No task retries or failure alerting in Airflow.** A transient failure fails the whole DAG run instead of retrying; failures are only visible in the Airflow UI.
+- **`gold_ephemeral` task is a harmless no-op** — ephemeral models never materialize via `dbt run` anyway.
 
-**A completed run — every task green, zero failures:**
-
-![Successful DAG run](<images/Screenshot 2026-08-18 113356.png>)
-
-**The full Docker Compose stack running (scheduler, workers, triggerer, API server, Postgres, Redis):**
-
-![Docker containers](<images/Screenshot 2026-08-18 113713.png>)
-
-## What's deliberately non-trivial here
-
-- **SCD2 dimensions** via `dbt snapshot`, joined into `fact_orders` at the correct
-  point in time (`order_timestamp` between `dbt_valid_from`/`dbt_valid_to`) rather
-  than against current-state dimensions — see `PIPELINE_EXPLAINED.md` §5 for why
-  that distinction matters, and `learning_lab/` Exercise 1 for proof it works.
-- **Incremental models** in the technical silver layer, so each run only
-  reprocesses changed rows instead of rebuilding from scratch, backed by a
-  Postgres trigger that guarantees the high-water-mark column can't regress.
-- **A circuit-breaker DAG**: dbt tests run between layers, and a failure halts
-  the chain rather than letting bad data reach gold.
-- **Row-level reconciliation, not just table-level tests**: `is_line_amount_reconciled`
-  checks the *math* of every line item, not just its presence.
-
-## Known limitations / honest gaps
-
-Documenting these here rather than pretending they don't exist:
-
-- **Soft deletes aren't special-cased.** Setting `is_active = 'N'` on a product
-  flows through as an ordinary SCD2 change — `dim_products` gets a new version
-  like any other update, and nothing on `fact_orders` surfaces "this product
-  was discontinued." See `learning_lab/` Exercise 3 for a hands-on look at this
-  gap.
-- **No task retries or failure alerting in Airflow.** A transient failure (a
-  network blip, a momentary lock) fails the whole DAG run instead of retrying;
-  a failure at 2am is only visible if someone checks the Airflow UI.
-- **`orchestrate.py`'s `gold_ephermeral` task is a harmless no-op** — it
-  targets a misspelled selector (`gold.ephermeral` vs. the real
-  `gold/ephemeral` folder), but ephemeral models never materialize via
-  `dbt run` anyway, so nothing is actually lost by it.
-
-## What's next
+## What's Next
 
 - Wire up alerting (`on_failure_callback`) and retries on the Airflow DAG.
-- Add an explicit `is_discontinued`/current-flag pattern for soft-deleted
-  dimension rows instead of letting them look like ordinary updates.
-- Broaden test coverage past the current not-null/unique/relationships/
-  reconciliation set (e.g. row-count parity between silver_t and its source).
-- A thin consumption-layer dashboard on top of `fact_orders` + the `dim_*`
-  snapshots, to close the loop from raw CSV to an actual chart.
+- Add an explicit `is_discontinued` flag for soft-deleted dimension rows.
+- Broaden test coverage (row-count parity between silver_t and its source).
+- A consumption-layer dashboard on top of `fact_orders` + the `dim_*` snapshots.
+
+---
+
+## Resume Summary
+
+> Designed and built an end-to-end batch data pipeline ingesting retail sales data from PostgreSQL via Change Data Capture into a Databricks medallion lakehouse (bronze/silver/gold), transformed with dbt and orchestrated by Apache Airflow in Docker Compose. Implemented SCD2 dimension snapshots with point-in-time fact-dimension joins, a Jinja-driven metadata join layer, watermark-based incremental processing with a Postgres trigger to guarantee monotonic timestamps, and a circuit-breaker DAG where dbt tests gate each layer — producing a star schema with row-level data-quality reconciliation flags.

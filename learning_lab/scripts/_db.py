@@ -1,7 +1,7 @@
 """Shared Postgres connection helper for the learning_lab scripts.
 
-Reuses the same postgres_ghost_connection env var and psycopg3 pattern as
-schema_table_creation/*.py — nothing new to configure.
+Reuses the same POSTGRES_CONNECTION_URL env var and psycopg3 pattern as
+schema_table_creation/*.py.
 """
 
 import os
@@ -11,13 +11,13 @@ import psycopg
 from dotenv import load_dotenv
 
 load_dotenv(Path(__file__).resolve().parents[2] / ".env")
-DATABASE_URL = os.getenv("postgres_ghost_connection")
+DATABASE_URL = os.getenv("POSTGRES_CONNECTION_URL")
 
 
 def get_connection():
     if not DATABASE_URL:
         raise RuntimeError(
-            "postgres_ghost_connection is not set in .env — copy .env.example to "
+            "POSTGRES_CONNECTION_URL is not set in .env — copy .env.example to "
             ".env and fill it in before running any learning_lab script."
         )
     return psycopg.connect(DATABASE_URL)

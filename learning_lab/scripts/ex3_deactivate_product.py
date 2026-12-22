@@ -17,7 +17,7 @@ unchanged. So after this change + a pipeline re-run:
     anywhere calling out "this product was inactive when this order
     happened." Nothing breaks, but nothing tells you either.
 
-This is intentional — see IMPROVEMENT_PLAN.md Priority 2 ("no explicit
+This is intentional — it's a documented known limitation ("no explicit
 handling of soft-deletes coming through CDC"). Treat this exercise as
 "go find the gap," not "watch a feature work."
 

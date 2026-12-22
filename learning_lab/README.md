@@ -140,10 +140,9 @@ told about it.
    at order time, with no `is_active` surfaced on the fact row itself to make that
    visible.
 
-This is documented as an open item in
-[`../IMPROVEMENT_PLAN.md`](../IMPROVEMENT_PLAN.md) (Priority 2 — "no explicit handling of
-soft-deletes"). You've now seen exactly what that sentence means in practice, which is a
-better way to understand it than reading the sentence.
+This is a documented known limitation (see the "Known Limitations" section in the main
+README). You've now seen exactly what it means in practice, which is a better way to
+understand it than reading a one-liner about it.
 
 ---
 
